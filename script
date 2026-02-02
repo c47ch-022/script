@@ -1,0 +1,101 @@
+-- Press B: teleport through locations and rob once at each (auto re-exec on server hop)
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local LP = Players.LocalPlayer
+local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
+local TeleportService = game:GetService("TeleportService")
+
+StarterGui:SetCore("SendNotification", {
+    Title = "Counterfeit Tycoon Script";
+    Text = "SCRIPT WORKING";
+    Duration = 3;
+})
+
+-- CHANGE THIS to your raw script URL
+local SCRIPT_URL = "PASTE_RAW_SCRIPT_URL_HERE"
+
+local PROMPTS = {}
+local RUNNING = false
+
+local LOCS = {
+    Vector3.new(3294, 92, -3168),
+    Vector3.new(3205, 63, -2030),
+    Vector3.new(2492, 30, -1973),
+    Vector3.new(2705, 63, -861),
+    Vector3.new(2644, 0, -329),
+    Vector3.new(2242, 24, -1342),
+}
+
+local function cache(d)
+    if d:IsA("ProximityPrompt") and d.ActionText:lower():find("rob") then
+        PROMPTS[d] = true
+    end
+end
+
+for _, d in ipairs(workspace:GetDescendants()) do
+    cache(d)
+end
+
+workspace.DescendantAdded:Connect(cache)
+workspace.DescendantRemoving:Connect(function(d)
+    PROMPTS[d] = nil
+end)
+
+local function robOnce(hrp)
+    for p in pairs(PROMPTS) do
+        local part = p.Parent
+        if part and part:IsA("BasePart") then
+            if (part.Position - hrp.Position).Magnitude <= p.MaxActivationDistance then
+                p.HoldDuration = 0
+                fireproximityprompt(p)
+            end
+        end
+    end
+end
+
+local function serverHop()
+    if queue_on_teleport then
+        queue_on_teleport('loadstring(game:HttpGet("'..SCRIPT_URL..'"))()')
+    end
+
+    local PlaceID = game.PlaceId
+    local Servers = {}
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(game:HttpGet(
+            "https://games.roblox.com/v1/games/"..PlaceID.."/servers/Public?sortOrder=Asc&limit=100"
+        ))
+    end)
+
+    if ok and data and data.data then
+        for _, v in pairs(data.data) do
+            if v.id ~= game.JobId and v.playing < v.maxPlayers then
+                table.insert(Servers, v.id)
+            end
+        end
+    end
+
+    if #Servers > 0 then
+        TeleportService:TeleportToPlaceInstance(PlaceID, Servers[math.random(#Servers)], LP)
+    end
+end
+
+UIS.InputBegan:Connect(function(input, gpe)
+    if gpe or input.KeyCode ~= Enum.KeyCode.B or RUNNING then return end
+    RUNNING = true
+
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then RUNNING = false return end
+
+    for _, pos in ipairs(LOCS) do
+        hrp.CFrame = CFrame.new(pos)
+        task.wait(0.4)
+        robOnce(hrp)
+        task.wait(0.4)
+    end
+
+    RUNNING = false
+    serverHop()
+end)
