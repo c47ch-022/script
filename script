@@ -1,20 +1,17 @@
--- Press B: teleport through locations and rob once at each (auto re-exec on server hop)
+-- Press B: teleport through locations and rob once at each
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local LP = Players.LocalPlayer
 local HttpService = game:GetService("HttpService")
 local StarterGui = game:GetService("StarterGui")
-local TeleportService = game:GetService("TeleportService")
 
+-- Notification on injection
 StarterGui:SetCore("SendNotification", {
     Title = "Counterfeit Tycoon Script";
     Text = "SCRIPT WORKING";
     Duration = 3;
 })
-
--- CHANGE THIS to your raw script URL
-local SCRIPT_URL = "PASTE_RAW_SCRIPT_URL_HERE"
 
 local PROMPTS = {}
 local RUNNING = false
@@ -24,7 +21,7 @@ local LOCS = {
     Vector3.new(3205, 63, -2030),
     Vector3.new(2492, 30, -1973),
     Vector3.new(2705, 63, -861),
-    Vector3.new(2644, 0, -329),
+    Vector3.new(2644, -0, -329),
     Vector3.new(2242, 24, -1342),
 }
 
@@ -56,28 +53,21 @@ local function robOnce(hrp)
 end
 
 local function serverHop()
-    if queue_on_teleport then
-        queue_on_teleport('loadstring(game:HttpGet("'..SCRIPT_URL..'"))()')
-    end
-
     local PlaceID = game.PlaceId
-    local Servers = {}
-    local ok, data = pcall(function()
-        return HttpService:JSONDecode(game:HttpGet(
-            "https://games.roblox.com/v1/games/"..PlaceID.."/servers/Public?sortOrder=Asc&limit=100"
-        ))
+    local AllServers = {}
+    local Success, Data = pcall(function()
+        return game.HttpService:JSONDecode(game:HttpGet("https://games.roblox.com/v1/games/"..PlaceID.."/servers/Public?sortOrder=Asc&limit=100"))
     end)
-
-    if ok and data and data.data then
-        for _, v in pairs(data.data) do
+    if Success and Data and Data.data then
+        for i,v in pairs(Data.data) do
             if v.id ~= game.JobId and v.playing < v.maxPlayers then
-                table.insert(Servers, v.id)
+                table.insert(AllServers, v.id)
             end
         end
     end
-
-    if #Servers > 0 then
-        TeleportService:TeleportToPlaceInstance(PlaceID, Servers[math.random(#Servers)], LP)
+    if #AllServers > 0 then
+        local NextServer = AllServers[math.random(1,#AllServers)]
+        game:GetService("TeleportService"):TeleportToPlaceInstance(PlaceID, NextServer, LP)
     end
 end
 
@@ -97,5 +87,5 @@ UIS.InputBegan:Connect(function(input, gpe)
     end
 
     RUNNING = false
-    serverHop()
+    serverHop() -- hop after finishing
 end)
