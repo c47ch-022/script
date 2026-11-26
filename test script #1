@@ -1,0 +1,861 @@
+--[[
+  MM2 Auto Dump (live-debugged, speed-tuned)
+  - Box UI + Remove button
+  - Auto-locates target, hidden serverhop
+  - SupremeValues whitelist (runtime) with permissive fallback
+  - Scans TradeModule.TradeInventory.Data + TradeGUI
+  - Fills up to 4 offer slots per trade; stacked items send as whole stack (1 slot)
+  - OfferItem increments by 1 per fire, so script tops up to full owned stack amount
+  - Delta-verifies adds by YourOffer slot count (name match is bonus, not gate)
+  - NEVER accepts an empty trade
+  - Accept uses real MM2 2-step GUI flow (Accept -> Confirm) + best-effort LastOffer remote
+  - Repeats until no tradeable items remain, then removes the script UI
+  - Reinjects after teleport via queue_on_teleport (ScriptUrl or LocalFile)
+
+  Target: https://www.roblox.com/users/12061804287/profile
+
+  RESUME SETUP (do one, this is what makes reinject actually work):
+  1) BEST: set CFG.ScriptUrl to a raw URL hosting this exact script.
+     The script will auto-save it to CFG.LocalFile (if writefile exists) and queue it.
+  2) OR: save this file as CFG.LocalFile in your executor workspace AND run it from there.
+  3) OR: put this script in your executor autoexec folder.
+
+  If your executor has no queue_on_teleport, use autoexec.
+]]
+
+local TARGET_USER_ID = 12061804287
+local TARGET_PROFILE = "https://www.roblox.com/users/" .. TARGET_USER_ID .. "/profile"
+
+local Players = game:GetService("Players")
+local TeleportService = game:GetService("TeleportService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+local GuiService = game:GetService("GuiService")
+local LocalPlayer = Players.LocalPlayer
+
+local CFG = {
+    AutoStart = true,
+    ScriptUrl = "",                 -- raw URL to this script for post-teleport resume
+    LocalFile = "MM2_AutoDump.lua", -- executor workspace file for post-teleport resume
+    AutoSaveLocalFile = true,       -- if ScriptUrl is set and writefile exists, save it locally
+
+    TradeTimeout = 20,
+    TradeCompleteTimeout = 25,
+    AddItemDelay = 0.08,
+    VerifyOfferDelay = 0.25,
+    AddRetryExtraDelay = 0.12,
+    PostAddSettleDelay = 0.03,
+    OfferFireDelay = 0.03,
+    MaxOfferFiresPerItem = 120,
+    AcceptDelay = 0.60,
+    AcceptRetries = 8,
+    AcceptRetryDelay = 0.30,
+
+    HopRetryDelay = 3,
+    MaxItemsPerTrade = 4,
+    MaxTradeCycles = 80,
+    FillPasses = 2,
+    Debug = true,
+
+    UseSupremeValuesWhitelist = true,
+    WhitelistMinExpected = 50,
+    OfferUnwhitelistedTradeGUIItems = true,
+
+    ClickCategoryTabs = true,
+    TabClickDelay = 0.12,
+    DumpTradeGUIOnAcceptFail = true,
+    RemoveUIOnDone = true,
+}
+
+local SUPREME_CATEGORIES = {
+    "https://www.supremevalues.com/mm2/godlies","https://www.supremevalues.com/mm2/ancients",
+    "https://www.supremevalues.com/mm2/chromas","https://www.supremevalues.com/mm2/vintages",
+    "https://www.supremevalues.com/mm2/legendaries","https://www.supremevalues.com/mm2/rares",
+    "https://www.supremevalues.com/mm2/uncommons","https://www.supremevalues.com/mm2/commons",
+    "https://www.supremevalues.com/mm2/pets","https://www.supremevalues.com/mm2/uniques",
+    "https://www.supremevalues.com/mm2/evos","https://www.supremevalues.com/mm2/misc",
+}
+
+local State = { Alive = true, Hopping = false, Trading = false, Done = false, Status = "Idle" }
+local Whitelist, WhitelistReady, WhitelistUsable = nil, false, false
+
+local function log(msg)
+    local s = "[MM2-DUMP] " .. tostring(msg)
+    print(s)
+    if CFG.Debug then pcall(function() warn(s) end) end
+end
+local function setStatus(ui, msg)
+    State.Status = tostring(msg)
+    log(State.Status)
+    if ui and ui.StatusLabel then ui.StatusLabel.Text = "Status: " .. State.Status end
+end
+local function safeDestroy(inst) if inst and inst.Parent then pcall(function() inst:Destroy() end) end end
+
+local function httpRequest(opts)
+    local req = (syn and syn.request) or (http and http.request) or http_request or request or (fluxus and fluxus.request) or (krnl and krnl.request)
+    if not req then return nil, "No HTTP request function" end
+    local ok, res = pcall(req, opts)
+    if not ok then return nil, res end
+    return res, nil
+end
+local function httpGet(url)
+    local res = select(1, httpRequest({ Url = url, Method = "GET", Headers = { ["User-Agent"] = "Mozilla/5.0" } }))
+    if res then local body = res.Body or res.body or ""; if type(body) == "string" and #body > 0 then return body end end
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if ok and type(body) == "string" and #body > 0 then return body end
+    return nil
+end
+
+local function normalizeName(s)
+    if s == nil then return nil end
+    s = tostring(s):gsub("<[^>]+>", " "):gsub("&amp;", "&"):gsub("&#39;", "'"):gsub("&quot;", '"'):gsub("&nbsp;", " ")
+    s = s:gsub("&#x27;", "'"):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("%(Knife%)", ""):gsub("%(Gun%)", ""):gsub("%(Pet%)", "")
+    s = s:gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+    if s == "" then return nil end
+    return s
+end
+local function nameKey(s) local n = normalizeName(s); return n and n:lower():gsub("[^a-z0-9]", "") or nil end
+local function isJunkName(name)
+    local n = normalizeName(name); if not n then return true end
+    local low = n:lower()
+    local exactJunk = {["accept"]=1,["decline"]=1,["close"]=1,["trade"]=1,["cancel"]=1,["ok"]=1,["confirm"]=1,["ready"]=1,["inventory"]=1,["your offer"]=1,["their offer"]=1,["your inventory"]=1,["their inventory"]=1,["weapons"]=1,["pets"]=1,["godlys"]=1,["godlies"]=1,["rares"]=1,["commons"]=1,["uncommons"]=1,["legendaries"]=1,["vintages"]=1,["chromas"]=1,["ancients"]=1,["effects"]=1,["misc"]=1,["uniques"]=1,["evos"]=1,["sets"]=1,["search"]=1,["filter"]=1,["sort"]=1,["all"]=1,["knives"]=1,["guns"]=1,["holiday"]=1,["christmas"]=1,["halloween"]=1,["template"]=1,["itemtemplate"]=1,["slottemplate"]=1,["example"]=1,["placeholder"]=1,["scrollingframe"]=1,["frame"]=1,["button"]=1,["textlabel"]=1,["imagelabel"]=1,["you"]=1,["them"]=1,["player"]=1,["offers"]=1,["empty"]=1,["none"]=1,["shop"]=1,["loading"]=1,["loading..."]=1,["..."]=1,["amount"]=1}
+    if exactJunk[low] then return true end
+    if low:find("template") or low:find("placeholder") or low:find("example") or low:find("loading") then return true end
+    if low:find("^x%d+%s*t%d+") or low:find("^page") or low:find("^next") or low:find("^prev") then return true end
+    if #n < 2 or #n > 64 or not low:match("[a-z]") then return true end
+    return false
+end
+
+local function addWhitelistName(wl, raw)
+    local n = normalizeName(raw); local k = nameKey(n)
+    if not n or not k or isJunkName(n) then return false end
+    local low = n:lower()
+    if low:find("supreme value") or low:find("murder mystery") or low:find("trade calculator") or low:find("discord") or low:find("trading server") then return false end
+    if not wl[k] then wl[k] = n; return true end
+    return false
+end
+local function buildSupremeWhitelist()
+    if not CFG.UseSupremeValuesWhitelist then WhitelistReady, WhitelistUsable = true, false; return {} end
+    local wl, total = {}, 0
+    for _, url in ipairs(SUPREME_CATEGORIES) do
+        if not State.Alive then break end
+        local body = httpGet(url)
+        if body then
+            local before = total
+            for slug in body:gmatch("[/=?]item=([^&\"'>%s]+)") do local name = slug:gsub("%%20"," "):gsub("%+"," "):gsub("_"," "); if addWhitelistName(wl,name) then total+=1 end end
+            for name in body:gmatch(">([^<]{2,64})</a>") do local n=normalizeName(name); if n and #n>=2 and #n<=40 and n:match("[A-Za-z]") and addWhitelistName(wl,n) then total+=1 end end
+            for _, attr in ipairs({"alt","title","data%-name","data%-item"}) do for name in body:gmatch(attr.."=\"([^\"]+)\"") do if addWhitelistName(wl,name) then total+=1 end end end
+            log(("Whitelist %s: +%d (total %d)"):format(url:match("/mm2/(.+)$") or url, total-before, total))
+        else log("Whitelist fetch failed: "..url) end
+        task.wait(0.05)
+    end
+    WhitelistReady, WhitelistUsable = true, total >= (CFG.WhitelistMinExpected or 50)
+    log("SupremeValues whitelist loaded: "..total.." | usable="..tostring(WhitelistUsable))
+    return wl
+end
+local function whitelistMatches(name)
+    if not CFG.UseSupremeValuesWhitelist then return true, "whitelist-off" end
+    if not WhitelistReady or not Whitelist or not WhitelistUsable then return true, "whitelist-unusable" end
+    local k = nameKey(name); if not k then return false, "no-key" end
+    if Whitelist[k] then return true, "exact" end
+    if #k >= 4 then for wk in pairs(Whitelist) do if #wk>=4 and (k:find(wk,1,true) or wk:find(k,1,true)) then return true, "fuzzy" end end end
+    return false, "not-in-whitelist"
+end
+
+local function buildUI()
+    local old = CoreGui:FindFirstChild("MM2TradeDumpUI"); if old then old:Destroy() end
+    local gui = Instance.new("ScreenGui"); gui.Name="MM2TradeDumpUI"; gui.ResetOnSpawn=false; gui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+    pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui); gui.Parent=CoreGui elseif gethui then gui.Parent=gethui() else gui.Parent=CoreGui end end)
+    if not gui.Parent then gui.Parent = CoreGui end
+    local box = Instance.new("Frame"); box.Size=UDim2.new(0,330,0,170); box.Position=UDim2.new(0,20,0.5,-85); box.BackgroundColor3=Color3.fromRGB(22,22,26); box.BorderSizePixel=0; box.Active=true; box.Draggable=true; box.Parent=gui
+    Instance.new("UICorner", box).CornerRadius = UDim.new(0,10); Instance.new("UIStroke", box).Color = Color3.fromRGB(70,70,80)
+    local title = Instance.new("TextLabel"); title.Size=UDim2.new(1,-80,0,32); title.Position=UDim2.new(0,12,0,6); title.BackgroundTransparency=1; title.Text="MM2 Auto Dump"; title.TextColor3=Color3.fromRGB(235,235,240); title.Font=Enum.Font.GothamBold; title.TextSize=16; title.TextXAlignment=Enum.TextXAlignment.Left; title.Parent=box
+    local removeBtn = Instance.new("TextButton"); removeBtn.Size=UDim2.new(0,60,0,26); removeBtn.Position=UDim2.new(1,-68,0,8); removeBtn.BackgroundColor3=Color3.fromRGB(170,50,60); removeBtn.Text="Remove"; removeBtn.TextColor3=Color3.fromRGB(255,255,255); removeBtn.Font=Enum.Font.GothamBold; removeBtn.TextSize=12; removeBtn.BorderSizePixel=0; removeBtn.Parent=box; Instance.new("UICorner", removeBtn).CornerRadius=UDim.new(0,6)
+    local targetLabel = Instance.new("TextLabel"); targetLabel.Size=UDim2.new(1,-24,0,18); targetLabel.Position=UDim2.new(0,12,0,40); targetLabel.BackgroundTransparency=1; targetLabel.Text="Target: "..tostring(TARGET_USER_ID); targetLabel.TextColor3=Color3.fromRGB(170,170,180); targetLabel.Font=Enum.Font.Gotham; targetLabel.TextSize=12; targetLabel.TextXAlignment=Enum.TextXAlignment.Left; targetLabel.Parent=box
+    local statusLabel = Instance.new("TextLabel"); statusLabel.Name="StatusLabel"; statusLabel.Size=UDim2.new(1,-24,0,54); statusLabel.Position=UDim2.new(0,12,0,60); statusLabel.BackgroundTransparency=1; statusLabel.Text="Status: Idle"; statusLabel.TextColor3=Color3.fromRGB(140,200,140); statusLabel.Font=Enum.Font.Gotham; statusLabel.TextSize=12; statusLabel.TextXAlignment=Enum.TextXAlignment.Left; statusLabel.TextYAlignment=Enum.TextYAlignment.Top; statusLabel.TextWrapped=true; statusLabel.Parent=box
+    local startBtn = Instance.new("TextButton"); startBtn.Size=UDim2.new(1,-24,0,34); startBtn.Position=UDim2.new(0,12,1,-44); startBtn.BackgroundColor3=Color3.fromRGB(60,120,200); startBtn.Text="Force Run"; startBtn.TextColor3=Color3.fromRGB(255,255,255); startBtn.Font=Enum.Font.GothamBold; startBtn.TextSize=14; startBtn.BorderSizePixel=0; startBtn.Parent=box; Instance.new("UICorner", startBtn).CornerRadius=UDim.new(0,8)
+    local ui = { Gui=gui, StatusLabel=statusLabel, StartBtn=startBtn }
+    removeBtn.MouseButton1Click:Connect(function() State.Alive=false; safeDestroy(gui); log("UI removed, script stopped.") end)
+    return ui
+end
+
+local function hideTeleportUI() pcall(function() TeleportService:SetTeleportGui(Instance.new("ScreenGui")) end); pcall(function() CoreGui.RobloxPromptGui.Enabled=false end) end
+local function getTargetPresence()
+    local body = HttpService:JSONEncode({ userIds = { TARGET_USER_ID } })
+    local res, err = httpRequest({ Url="https://presence.roblox.com/v1/presence/users", Method="POST", Headers={["Content-Type"]="application/json"}, Body=body })
+    if not res then return nil, err end
+    local data; pcall(function() data = HttpService:JSONDecode(res.Body or res.body or "") end)
+    if not data or not data.userPresences or not data.userPresences[1] then return nil, "Bad presence response" end
+    return data.userPresences[1], nil
+end
+local function findTargetServer()
+    local presence, err = getTargetPresence(); if not presence then return nil, err end
+    if presence.userPresenceType ~= 2 then return nil, "Target not in game (presence="..tostring(presence.userPresenceType)..")" end
+    if not presence.gameId or presence.gameId == "" then return nil, "Target gameId unavailable (private joins/presence)" end
+    return { placeId = presence.placeId or game.PlaceId, gameId = presence.gameId }, nil
+end
+local function teleportToJob(placeId, jobId) hideTeleportUI(); local ok, err = pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId, LocalPlayer) end); return ok, err end
+
+local function fireRemote(remote, ...)
+    if not remote then return false, "remote nil" end
+    local args = {...}; local ok, err
+    if remote:IsA("RemoteEvent") then ok,err = pcall(function() remote:FireServer(table.unpack(args)) end)
+    elseif remote:IsA("RemoteFunction") then ok,err = pcall(function() remote:InvokeServer(table.unpack(args)) end)
+    else return false, "not a remote" end
+    return ok, err
+end
+local function getTradeRemotes()
+    local rs = ReplicatedStorage
+    local function findIn(names) for _,n in ipairs(names) do local r=rs:FindFirstChild(n,true); if r and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then return r end end return nil end
+    local remotes = {
+        SendRequest=findIn({"SendRequest","RequestTrade","SendTradeRequest","SendTrade","TradeRequest"}),
+        AcceptRequest=findIn({"AcceptRequest","AcceptTradeRequest"}),
+        AddItem=findIn({"OfferItem","AddItem","AddTradeItem","Offer","SelectItem","EquipItem","AddWeapon","OfferWeapon","AddPet","AddToTrade"}),
+        AcceptTrade=findIn({"AcceptTrade","Accept","ConfirmTrade","AcceptOffer","ReadyTrade","TradeAccept","Ready","AcceptDeal","Confirm"}),
+        DeclineTrade=findIn({"DeclineTrade","Decline","CancelTrade","TradeDecline","Cancel"}),
+        CancelAccept=findIn({"CancelAccept"}),
+    }
+    for k,v in pairs(remotes) do log("Remote "..k..": "..(v and v:GetFullName() or "NOT FOUND")) end
+    return remotes
+end
+
+local function getTradeGUI()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui"); if not pg then return nil end
+    for _,name in ipairs({"TradeGUI","Trade","TradingGUI","TradeGui","Trading","TradeMenu","TradeGUI_Phone"}) do local g=pg:FindFirstChild(name,true); if g then return g end end
+    for _,c in ipairs(pg:GetDescendants()) do if (c:IsA("ScreenGui") or c:IsA("GuiObject")) then local n=c.Name:lower(); if n:find("trade") and not n:find("tradeserver") and not n:find("tradehistory") then return c end end end
+    return nil
+end
+local function isTradeOpen() local g=getTradeGUI(); if not g then return false end; if g:IsA("ScreenGui") then return g.Enabled end; if g:IsA("GuiObject") then return g.Visible end; return true end
+local function waitForTradeOpen(timeout)
+    local t0=os.clock()
+    while os.clock()-t0<timeout do
+        if not State.Alive then return false end
+        if isTradeOpen() then
+            local t1=os.clock()
+            while os.clock()-t1<1.5 do
+                local g=getTradeGUI(); if not g then break end
+                local trade=g:FindFirstChild("Container",true); trade=trade and trade:FindFirstChild("Trade",true)
+                local yo=trade and trade:FindFirstChild("YourOffer")
+                if yo and yo:FindFirstChild("Container") then return true end
+                task.wait(0.05)
+            end
+            return true
+        end
+        task.wait(0.12)
+    end
+    return isTradeOpen()
+end
+local function waitForTradeClosed(timeout) local t0=os.clock(); while os.clock()-t0<timeout do if not State.Alive then return true end; if not isTradeOpen() then return true end; task.wait(0.15) end; return not isTradeOpen() end
+local function dumpTradeGUIButtons(gui, reason)
+    if not gui then log("TradeGUI dump ("..reason.."): no GUI"); return end
+    log("TradeGUI dump ("..reason.."):")
+    local n=0
+    for _,d in ipairs(gui:GetDescendants()) do
+        if d:IsA("GuiButton") then n+=1; local txt=""; local tl=d:FindFirstChildWhichIsA("TextLabel",true); if tl and tl.Text then txt=tl.Text:gsub("%s+"," "):sub(1,40) end
+            local vis="?"; pcall(function() vis=tostring(d.Visible) end)
+            if n<=120 then log(("  [BTN %d] %s | text='%s' | visible=%s"):format(n,d:GetFullName(),txt,vis)) end
+        end
+    end
+end
+
+local function fireClick(button)
+    if not button or not button.Parent then return false end
+    local fired=false
+    pcall(function() if firesignal then if button.MouseButton1Down then firesignal(button.MouseButton1Down) end; if button.MouseButton1Click then firesignal(button.MouseButton1Click); fired=true end; if button.Activated then firesignal(button.Activated); fired=true end; if button.MouseButton1Up then firesignal(button.MouseButton1Up) end end end)
+    if not fired then pcall(function() if getconnections then for _,sig in ipairs({button.MouseButton1Click,button.Activated,button.MouseButton1Down,button.MouseButton1Up}) do if sig then for _,conn in ipairs(getconnections(sig)) do pcall(function() if conn.Fire then conn:Fire() elseif conn.Function then conn.Function() end end); fired=true end end end end end) end
+    if not fired then pcall(function() local inset=GuiService:GetGuiInset(); local pos=button.AbsolutePosition+(button.AbsoluteSize/2)+inset; local vu=game:GetService("VirtualUser"); vu:Button1Down(Vector2.new(pos.X,pos.Y)); task.wait(0.03); vu:Button1Up(Vector2.new(pos.X,pos.Y)); fired=true end) end
+    return fired
+end
+
+local function clickCategoryTabs(gui)
+    if not CFG.ClickCategoryTabs or not gui then return end
+    local wanted={["all"]=1,["weapons"]=1,["weapon"]=1,["knives"]=1,["knife"]=1,["guns"]=1,["gun"]=1,["pets"]=1,["pet"]=1,["misc"]=1,["effects"]=1,["inventory"]=1}
+    local clicked={}
+    for _,d in ipairs(gui:GetDescendants()) do
+        if d:IsA("GuiButton") then
+            local txt=""; local tl=d:FindFirstChildWhichIsA("TextLabel",true); if tl and tl.Text then txt=tl.Text:lower():gsub("%s+","") end
+            local n=d.Name:lower():gsub("%s+",""); local key=wanted[txt] and txt or (wanted[n] and n or nil)
+            if key and not clicked[key] then
+                local full=d:GetFullName():lower()
+                if not full:find("offer") and not full:find("accept") and not full:find("decline") and not full:find("confirm") then
+                    if fireClick(d) then clicked[key]=true; task.wait(CFG.TabClickDelay) end
+                end
+            end
+        end
+    end
+end
+
+local function collectTradeInventoryItems()
+    local out={}
+    local ok,mod = pcall(function() return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("TradeModule")) end)
+    if not ok or type(mod)~="table" then return out end
+    local inv=mod.TradeInventory; local data=inv and inv.Data; if type(data)~="table" then return out end
+    for cat,subcats in pairs(data) do
+        if type(subcats)=="table" then
+            for _,items in pairs(subcats) do
+                if type(items)=="table" then
+                    for itemId,itemData in pairs(items) do
+                        local nm,frameBtn,amount=nil,nil,1
+                        if type(itemData)=="table" then
+                            local frame=itemData.Frame
+                            if frame then
+                                local lbl=frame:FindFirstChild("ItemName",true); local l2=lbl and (lbl:FindFirstChild("Label") or lbl:FindFirstChildWhichIsA("TextLabel",true))
+                                if l2 and l2:IsA("TextLabel") then nm=l2.Text end
+                                frameBtn=frame:FindFirstChild("ActionButton",true)
+                                local amt=frame:FindFirstChild("Amount",true)
+                                if amt and amt:IsA("TextLabel") then local n=tonumber((amt.Text or ""):match("%d+")); if n and n>0 then amount=n end end
+                            end
+                            nm=nm or itemData.ItemName or itemData.Name
+                            local da=itemData.Amount or itemData.amount or itemData.Count or itemData.count or itemData.Quantity
+                            if type(da)=="number" and da>0 then amount=math.max(amount,da) end
+                        end
+                        nm=normalizeName(nm or tostring(itemId))
+                        if nm and not isJunkName(nm) then
+                            out[#out+1]={Name=nm,Data=itemData,Source="TradeInventory",ItemId=tostring(itemId),Category=tostring(cat),Button=frameBtn,Amount=amount}
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local seen,unique={},{}
+    for _,it in ipairs(out) do local k=nameKey(it.Name); if k and not seen[k] then seen[k]=true; unique[#unique+1]=it end end
+    log("TradeInventory.Data scan found "..#unique.." items")
+    for i,it in ipairs(unique) do if i<=60 then log(("  [INV %d] %s x%s | %s/%s"):format(i,it.Name,tostring(it.Amount or 1),tostring(it.ItemId),tostring(it.Category))) end end
+    return unique
+end
+
+local function collectTradeGUIInventoryButtons()
+    local gui=getTradeGUI(); if not gui then log("TradeGUI not found for button scan"); return {} end
+    clickCategoryTabs(gui)
+    local containers,mainContainers={},{}
+    for _,d in ipairs(gui:GetDescendants()) do
+        if d:IsA("ScrollingFrame") or d:IsA("Frame") or d:IsA("Folder") then
+            local n=d.Name:lower(); local full=d:GetFullName():lower()
+            local bad=n:find("offer") or n:find("their") or n:find("confirm") or n:find("accept") or n:find("decline") or full:find("theiroffer") or full:find("youroffer")
+            local good=n:find("inventory") or n:find("items") or n:find("container") or n:find("weapon") or n:find("knife") or n:find("gun") or n:find("pet") or n:find("your") or n:find("list") or n:find("scroll")
+            if good and not bad then containers[#containers+1]=d; if full:find(".main.") and not full:find("._mo.") then mainContainers[#mainContainers+1]=d end end
+        end
+    end
+    local scanRoots = (#mainContainers>0) and mainContainers or ((#containers>0) and containers or {gui})
+    local function isInBadArea(d) local p=d.Parent; while p and p~=gui and p~=nil do local pn=p.Name:lower(); if pn:find("youroffer") or pn:find("theiroffer") or pn:find("offerframe") or pn:find("playeroffer") then return true end; if pn=="accept" or pn=="decline" or pn=="confirm" then return true end; p=p.Parent end; return false end
+    local function getItemNameFromButton(d)
+        local newItem=d.Parent and d.Parent.Parent; local itemNameLabel=newItem and newItem:FindFirstChild("ItemName",true)
+        if itemNameLabel then local lbl=itemNameLabel:FindFirstChild("Label") or itemNameLabel:FindFirstChildWhichIsA("TextLabel",true); if lbl and lbl:IsA("TextLabel") and lbl.Text~="" and not isJunkName(lbl.Text) then return lbl.Text end end
+        for _,tl in ipairs(d:GetDescendants()) do if tl:IsA("TextLabel") and tl.Text~="" then local t=tl.Text; if not isJunkName(t) and #t>=2 and #t<=40 and t:match("[A-Za-z]") then return t end end end
+        if not isJunkName(d.Name) then return d.Name end
+        return nil
+    end
+    local items={}
+    for _,root in ipairs(scanRoots) do
+        for _,d in ipairs(root:GetDescendants()) do
+            if not (d:IsA("GuiButton") or d:IsA("TextButton") or d:IsA("ImageButton")) then continue end
+            local dn=d.Name:lower(); if dn:find("template") or dn:find("placeholder") or dn:find("example") then continue end
+            if dn:find("close") or dn:find("accept") or dn:find("decline") or dn:find("confirm") then continue end
+            if isInBadArea(d) then continue end
+            local itemName=getItemNameFromButton(d)
+            if itemName and not isJunkName(itemName) then items[#items+1]={Name=normalizeName(itemName),Button=d,Source="TradeGUIBtn",Amount=1} end
+        end
+    end
+    local seen,unique={},{}
+    for _,it in ipairs(items) do local k=nameKey(it.Name); if k and not seen[k] then seen[k]=true; unique[#unique+1]=it end end
+    log("TradeGUI button scan found "..#unique.." items")
+    return unique
+end
+
+local function getOwnedTradeableItems()
+    local invItems = collectTradeInventoryItems()
+    local guiButtons = collectTradeGUIInventoryButtons()
+    local lookupInv, lookupGui = {}, {}
+    for _,it in ipairs(invItems) do lookupInv[nameKey(it.Name)] = it end
+    for _,it in ipairs(guiButtons) do lookupGui[nameKey(it.Name)] = it end
+    local merged, seen = {}, {}
+    local function consider(it, fromGUI)
+        local k=nameKey(it.Name); if not k or seen[k] then return end
+        local ok,reason = whitelistMatches(it.Name)
+        local allow = ok
+        if (not allow) and fromGUI and CFG.OfferUnwhitelistedTradeGUIItems then allow = true end
+        if allow then
+            seen[k]=true
+            local inv=lookupInv[k]; local gb=lookupGui[k]
+            if inv then it.ItemId=it.ItemId or inv.ItemId; it.Category=it.Category or inv.Category; it.Button=it.Button or inv.Button; it.Amount=math.max(tonumber(it.Amount) or 1, tonumber(inv.Amount) or 1) end
+            if gb then it.Button=it.Button or gb.Button end
+            merged[#merged+1]=it
+        else log(("  [REJ] %s | %s | %s"):format(it.Name,reason,tostring(it.Source))) end
+    end
+    for _,it in ipairs(invItems) do consider(it,true) end
+    for _,it in ipairs(guiButtons) do consider(it,true) end
+    if #merged==0 and (#invItems>0 or #guiButtons>0) then
+        log("Whitelist filtered everything; falling back to all inventory/gui items.")
+        for _,it in ipairs(invItems) do local k=nameKey(it.Name); if k and not seen[k] then seen[k]=true; merged[#merged+1]=it end end
+        for _,it in ipairs(guiButtons) do local k=nameKey(it.Name); if k and not seen[k] then seen[k]=true; merged[#merged+1]=it end end
+    end
+    log("Final owned tradeable items: "..#merged)
+    for i,it in ipairs(merged) do log(("  [FINAL %d] %s x%s (%s) id=%s cat=%s"):format(i,it.Name,tostring(it.Amount or 1),tostring(it.Source),tostring(it.ItemId),tostring(it.Category))) end
+    return merged
+end
+
+local function sendTradeRequest(remotes, targetPlayer)
+    for _,fn in ipairs({
+        function() return fireRemote(remotes.SendRequest, targetPlayer) end,
+        function() return fireRemote(remotes.SendRequest, targetPlayer.Name) end,
+        function() return fireRemote(remotes.SendRequest, targetPlayer.UserId) end,
+    }) do if fn() then return true end end
+    return false
+end
+
+local function resolveMM2Item(itemName)
+    local ok,mod = pcall(function() return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("TradeModule")) end)
+    if not ok or type(mod)~="table" then return nil,nil,nil,1 end
+    local inv=mod.TradeInventory; local data=inv and inv.Data; if type(data)~="table" then return nil,nil,nil,1 end
+    local want=nameKey(itemName)
+    for cat,subcats in pairs(data) do
+        if type(subcats)=="table" then
+            for _,items in pairs(subcats) do
+                if type(items)=="table" then
+                    for itemId,itemData in pairs(items) do
+                        local nm,frameBtn,amount=nil,nil,1
+                        if type(itemData)=="table" then
+                            local frame=itemData.Frame
+                            if frame then
+                                local lbl=frame:FindFirstChild("ItemName",true); local l2=lbl and (lbl:FindFirstChild("Label") or lbl:FindFirstChildWhichIsA("TextLabel",true))
+                                if l2 and l2:IsA("TextLabel") then nm=l2.Text end
+                                frameBtn=frame:FindFirstChild("ActionButton",true)
+                                local amt=frame:FindFirstChild("Amount",true)
+                                if amt and amt:IsA("TextLabel") then local n=tonumber((amt.Text or ""):match("%d+")); if n and n>0 then amount=n end end
+                            end
+                            nm=nm or itemData.ItemName or itemData.Name
+                            local da=itemData.Amount or itemData.amount or itemData.Count or itemData.count or itemData.Quantity
+                            if type(da)=="number" and da>0 then amount=math.max(amount,da) end
+                        end
+                        nm=nm or tostring(itemId)
+                        local k=nameKey(nm)
+                        if k and want and (k==want or (#k>=4 and #want>=4 and (k:find(want,1,true) or want:find(k,1,true)))) then
+                            return tostring(itemId), tostring(cat), frameBtn, amount
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil,nil,nil,1
+end
+
+local function getYourOfferSlotInfo()
+    local gui=getTradeGUI(); if not gui then return {}, 0 end
+    local trade=gui:FindFirstChild("Container",true); trade=trade and trade:FindFirstChild("Trade",true)
+    local yo=trade and trade:FindFirstChild("YourOffer"); if not yo then return {}, 0 end
+    local cont=yo:FindFirstChild("Container"); if not cont then return {}, 0 end
+    local slots, filled = {}, 0
+    for _,ch in ipairs(cont:GetChildren()) do
+        if ch:IsA("GuiObject") and ch.Name:match("NewItem") then
+            local lbl=ch:FindFirstChild("ItemName",true); local l2=lbl and (lbl:FindFirstChild("Label") or lbl:FindFirstChildWhichIsA("TextLabel",true))
+            local txt = (l2 and l2:IsA("TextLabel") and l2.Text) or ""
+            local amtNode=ch:FindFirstChild("Amount",true); local a2=amtNode and (amtNode:FindFirstChild("Label") or amtNode:FindFirstChildWhichIsA("TextLabel",true))
+            local amtTxt = (a2 and a2:IsA("TextLabel") and a2.Text) or (amtNode and amtNode:IsA("TextLabel") and amtNode.Text) or ""
+            local hasViewport=false
+            for _,d in ipairs(ch:GetDescendants()) do
+                if d:IsA("ViewportFrame") and d.Visible then hasViewport=true; break end
+            end
+            local isFilled = ch.Visible and txt~="" and not isJunkName(txt)
+            if not isFilled and ch.Visible and hasViewport and txt~="" then isFilled = not isJunkName(txt) end
+            slots[#slots+1] = {name=ch.Name, visible=ch.Visible, text=txt, amount=amtTxt, hasViewport=hasViewport, filled=isFilled}
+            if isFilled then filled += 1 end
+        end
+    end
+    return slots, filled
+end
+
+local function countYourOfferItems()
+    local _, filled = getYourOfferSlotInfo()
+    return filled
+end
+
+local function logOfferSlots(prefix)
+    local slots, filled = getYourOfferSlotInfo()
+    log((prefix or "YourOffer slots") .. ": filled="..filled.."/"..#slots)
+    for i,s in ipairs(slots) do
+        log(("  [SLOT %d] %s vis=%s filled=%s vp=%s item='%s' amt='%s'"):format(
+            i, s.name, tostring(s.visible), tostring(s.filled), tostring(s.hasViewport),
+            tostring(s.text):sub(1,28), tostring(s.amount):sub(1,12)
+        ))
+    end
+    return slots, filled
+end
+
+local function isItemInYourOffer(itemName)
+    local slots = getYourOfferSlotInfo()
+    local want=nameKey(itemName)
+    for _,s in ipairs(slots) do
+        if s.filled then
+            local k=nameKey(s.text)
+            if k and want and (k==want or (#k>=4 and #want>=4 and (k:find(want,1,true) or want:find(k,1,true)))) then
+                return true
+            end
+        end
+    end
+    local gui=getTradeGUI(); if not gui then return false end
+    local trade=gui:FindFirstChild("Container",true); trade=trade and trade:FindFirstChild("Trade",true)
+    local yo=trade and trade:FindFirstChild("YourOffer"); if not yo then return false end
+    for _,d in ipairs(yo:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Visible and d.Text~="" then
+            local k=nameKey(d.Text)
+            if k and want and (k==want or (#k>=4 and #want>=4 and (k:find(want,1,true) or want:find(k,1,true)))) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function addItemToTrade(remotes, item)
+    local name=item.Name
+    local function resolve()
+        local realId,realCat,invBtn,amount = resolveMM2Item(name)
+        realId=realId or item.ItemId; realCat=realCat or item.Category
+        local btn=item.Button or invBtn
+        amount=math.max(tonumber(amount) or 1, tonumber(item.Amount) or 1)
+        return realId, realCat, btn, amount
+    end
+
+    local beforeSlots, beforeFilled = getYourOfferSlotInfo()
+    local realId,realCat,btn,amount = resolve()
+    local firesWanted = math.clamp(math.floor(amount), 1, CFG.MaxOfferFiresPerItem or 120)
+
+    local function fireStack(label)
+        if btn and btn.Parent then
+            fireClick(btn)
+            log(("Click-fired '%s' [%s]"):format(name,label))
+            task.wait(0.08)
+        end
+        if remotes.AddItem and realId and realCat then
+            for i=1,firesWanted do
+                if not State.Alive or not isTradeOpen() then break end
+                fireRemote(remotes.AddItem, realId, realCat)
+                if i == 1 or i == firesWanted or i % 25 == 0 then
+                    log(("OfferItem %s/%s '%s' fire %d/%d [%s]"):format(tostring(realId),tostring(realCat),name,i,firesWanted,label))
+                end
+                if firesWanted > 1 then task.wait(CFG.OfferFireDelay or 0.03) end
+            end
+        else
+            log(("Missing OfferItem remote or id/cat for '%s' (id=%s cat=%s)"):format(name,tostring(realId),tostring(realCat)))
+        end
+
+        local t0 = os.clock()
+        local verified, afterFilled = false, beforeFilled
+        while os.clock()-t0 < (CFG.VerifyOfferDelay or 0.25) do
+            local _, af = getYourOfferSlotInfo()
+            afterFilled = af
+            local nameMatched = isItemInYourOffer(name)
+            if (af - beforeFilled) > 0 or nameMatched then
+                verified = true
+                log(("VERIFIED '%s' x%s [%s] | delta=%d nameMatch=%s filled=%d->%d"):format(
+                    name, tostring(amount), label, af-beforeFilled, tostring(nameMatched), beforeFilled, af))
+                break
+            end
+            task.wait(0.05)
+        end
+        if not verified then
+            local _, af = getYourOfferSlotInfo(); afterFilled = af
+            local nameMatched = isItemInYourOffer(name)
+            log(("NOT VERIFIED '%s' x%s [%s] | delta=%d nameMatch=%s filled=%d->%d"):format(
+                name, tostring(amount), label, afterFilled-beforeFilled, tostring(nameMatched), beforeFilled, afterFilled))
+        end
+        task.wait(CFG.PostAddSettleDelay or 0.03)
+        return verified, afterFilled
+    end
+
+    local ok, afterFilled = fireStack("1")
+    if ok then task.wait(CFG.AddItemDelay); return true end
+
+    task.wait(CFG.AddRetryExtraDelay)
+    local rid2,rcat2,rbtn2,amt2 = resolveMM2Item(name)
+    if rid2 then realId,realCat,amount = rid2,rcat2,math.max(amount,amt2 or 1) end
+    if rbtn2 then btn=rbtn2 end
+    firesWanted = math.clamp(math.floor(amount), 1, CFG.MaxOfferFiresPerItem or 120)
+    _, beforeFilled = getYourOfferSlotInfo()
+    ok, afterFilled = fireStack("2")
+    if ok then task.wait(CFG.AddItemDelay); return true end
+
+    log(("FAILED to add '%s' (id=%s cat=%s). Slots filled now=%d"):format(name, tostring(realId), tostring(realCat), afterFilled))
+    return false
+end
+
+local function getLastOfferBestEffort()
+    local ok,mod = pcall(function() return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("TradeModule")) end)
+    if not ok or type(mod)~="table" then return nil end
+    local getuv = getupvalues or (debug and debug.getupvalues); if type(getuv)~="function" then return nil end
+    for _,fname in ipairs({"ConnectActions","UpdateTrade"}) do
+        local f=mod[fname]
+        if type(f)=="function" then
+            local ok2,ups=pcall(getuv,f)
+            if ok2 and type(ups)=="table" then
+                for _,uv in pairs(ups) do if type(uv)=="number" and uv>10000 and uv~=game.PlaceId*3 then return uv end end
+            end
+        end
+    end
+    return nil
+end
+
+local function clickAcceptButtons(gui)
+    local clickedAny=false; if not gui then return false end
+    for _,d in ipairs(gui:GetDescendants()) do
+        if d:IsA("GuiButton") then
+            local n=d.Name:lower(); local t=""; local tl=d:FindFirstChildWhichIsA("TextLabel",true); if tl and tl.Text then t=tl.Text:lower() end
+            local isAccept=n:find("accept") or n:find("confirm") or n:find("ready") or t:find("accept") or t:find("confirm") or t:find("ready")
+            local isDecline=n:find("decline") or n:find("cancel") or t:find("decline") or t:find("cancel")
+            if isAccept and not isDecline then if fireClick(d) then clickedAny=true end end
+        end
+    end
+    return clickedAny
+end
+
+local function acceptTrade(remotes)
+    local function findAcceptParts()
+        local g=getTradeGUI(); if not g then return nil,nil,nil end
+        local acceptFrame
+        for _,d in ipairs(g:GetDescendants()) do if d.Name=="Accept" and d:IsA("Frame") and d.Parent and d.Parent.Name=="Actions" then acceptFrame=d; break end end
+        if not acceptFrame then return nil,nil,nil end
+        local confirmFrame=acceptFrame:FindFirstChild("Confirm")
+        return acceptFrame:FindFirstChild("ActionButton"), confirmFrame and confirmFrame:FindFirstChild("ActionButton"), acceptFrame
+    end
+    for round=1,CFG.AcceptRetries do
+        if not State.Alive or not isTradeOpen() then break end
+        local mainBtn,confirmBtn,acceptFrame=findAcceptParts()
+        if mainBtn and mainBtn.Parent then fireClick(mainBtn); log("Accept GUI: main (round "..round..")"); task.wait(0.35) end
+        local t0=os.clock()
+        while os.clock()-t0<2 do
+            local _,cBtn,aFrame=findAcceptParts()
+            if aFrame then local confirm=aFrame:FindFirstChild("Confirm"); if confirm and confirm.Visible and cBtn then task.wait(0.25); fireClick(cBtn); log("Accept GUI: Confirm clicked"); break end end
+            task.wait(0.12)
+        end
+        local lastOffer=getLastOfferBestEffort()
+        if lastOffer~=nil and remotes.AcceptTrade then fireRemote(remotes.AcceptTrade, game.PlaceId*3, lastOffer)
+        elseif remotes.AcceptTrade then pcall(function() fireRemote(remotes.AcceptTrade) end) end
+        clickAcceptButtons(getTradeGUI())
+        task.wait(CFG.AcceptRetryDelay)
+        if not isTradeOpen() then log("Trade closed after accept round "..round); return true end
+    end
+    if isTradeOpen() and CFG.DumpTradeGUIOnAcceptFail then dumpTradeGUIButtons(getTradeGUI(),"accept-failed") end
+    return not isTradeOpen()
+end
+
+local function doOneTrade(ui, remotes, targetPlayer, candidates)
+    if not State.Alive then return false, 0 end
+    setStatus(ui, "Sending trade request...")
+    if not sendTradeRequest(remotes, targetPlayer) then log("SendRequest failed"); return false, 0 end
+    setStatus(ui, "Waiting for trade window...")
+    if not waitForTradeOpen(CFG.TradeTimeout) then log("Trade window did not open"); return false, 0 end
+    task.wait(0.35)
+    logOfferSlots("YourOffer before add")
+
+    local invItems = collectTradeInventoryItems()
+    local invLookup = {}
+    for _,it in ipairs(invItems) do invLookup[nameKey(it.Name)] = it end
+    for _,it in ipairs(candidates) do
+        local live=invLookup[nameKey(it.Name)]
+        if live then it.ItemId=it.ItemId or live.ItemId; it.Category=it.Category or live.Category; it.Button=live.Button or it.Button; it.Amount=math.max(tonumber(it.Amount) or 1, tonumber(live.Amount) or 1) end
+    end
+
+    local offered, attemptedKeys = 0, {}
+    for pass=1,CFG.FillPasses do
+        for _,item in ipairs(candidates) do
+            if not State.Alive or not isTradeOpen() then break end
+            if offered >= CFG.MaxItemsPerTrade then break end
+            local k = nameKey(item.Name)
+            if k and not attemptedKeys[k] then
+                local live=invLookup[nameKey(item.Name)]
+                if live then item.ItemId=item.ItemId or live.ItemId; item.Category=item.Category or live.Category; item.Button=live.Button or item.Button end
+                local okAdd = addItemToTrade(remotes, item)
+                if okAdd then
+                    offered += 1
+                    attemptedKeys[k] = true
+                    local _, nowFilled = getYourOfferSlotInfo()
+                    log(("Slot fill progress: %d/%d (pass %d) item='%s' x%s visibleFilled=%d"):format(
+                        offered, CFG.MaxItemsPerTrade, pass, item.Name, tostring(item.Amount or 1), nowFilled))
+                else
+                    if pass >= CFG.FillPasses then attemptedKeys[k] = true end
+                end
+            end
+        end
+        if offered >= CFG.MaxItemsPerTrade or not isTradeOpen() then break end
+        logOfferSlots(("After pass "..pass))
+        task.wait(0.15)
+        invItems = collectTradeInventoryItems()
+        invLookup = {}
+        for _,it in ipairs(invItems) do invLookup[nameKey(it.Name)] = it end
+    end
+
+    local _, visibleCount = logOfferSlots("YourOffer final")
+    log(("Offer summary: added=%d visibleFilled=%d candidates=%d maxSlots=%d"):format(offered, visibleCount, #candidates, CFG.MaxItemsPerTrade))
+
+    if offered == 0 and visibleCount == 0 then
+        setStatus(ui, "No items landed in trade box; declining to avoid empty accept")
+        pcall(function() if remotes.DeclineTrade then fireRemote(remotes.DeclineTrade) end end)
+        task.wait(0.5)
+        return false, 0
+    end
+
+    setStatus(ui, ("Added %d slot(s), %d visible. Accepting..."):format(offered, visibleCount))
+    task.wait(CFG.AcceptDelay)
+    local accepted = acceptTrade(remotes)
+    log("Accept result: "..tostring(accepted).." | tradeOpen="..tostring(isTradeOpen()))
+    waitForTradeClosed(CFG.TradeCompleteTimeout)
+    task.wait(0.5)
+    return true, math.max(offered, visibleCount)
+end
+
+local function doTradeDump(ui)
+    if State.Trading or State.Done then return end
+    State.Trading = true
+    local targetPlayer = Players:GetPlayerByUserId(TARGET_USER_ID)
+    if not targetPlayer then setStatus(ui,"Target not in this server"); State.Trading=false; return false end
+    local remotes = getTradeRemotes()
+    if CFG.UseSupremeValuesWhitelist and not WhitelistReady then setStatus(ui,"Loading SupremeValues whitelist..."); Whitelist = buildSupremeWhitelist() end
+
+    local cycle, totalOffered = 0, 0
+    while State.Alive and cycle < CFG.MaxTradeCycles do
+        cycle += 1
+        targetPlayer = Players:GetPlayerByUserId(TARGET_USER_ID)
+        if not targetPlayer then setStatus(ui,"Target left server"); break end
+        setStatus(ui, "Cycle "..cycle..": scanning inventory...")
+        local allItems = getOwnedTradeableItems()
+        if #allItems == 0 then
+            setStatus(ui, "No tradeable items left. Done. Offered slots: "..totalOffered)
+            State.Done = true
+            break
+        end
+        setStatus(ui, ("Cycle %d: %d item(s) left, filling up to %d slots..."):format(cycle, #allItems, CFG.MaxItemsPerTrade))
+        local ok, offered = doOneTrade(ui, remotes, targetPlayer, allItems)
+        totalOffered += (offered or 0)
+        if not ok then log("Trade cycle failed; retry in 1.5s"); task.wait(1.5) else task.wait(0.6) end
+        if isTradeOpen() then pcall(function() if remotes.DeclineTrade then fireRemote(remotes.DeclineTrade) end end); pcall(function() if remotes.CancelAccept then fireRemote(remotes.CancelAccept) end end); task.wait(0.4) end
+    end
+
+    if not State.Done then setStatus(ui, "Stopped. Cycles="..cycle.." offered slots="..totalOffered) end
+    State.Trading = false
+    if State.Done and CFG.RemoveUIOnDone and ui and ui.Gui then
+        task.delay(1.0, function() safeDestroy(ui.Gui); State.Alive=false; log("Dump complete; UI removed.") end)
+    end
+    return State.Done
+end
+
+local function getQueueTeleport()
+    return queue_on_teleport
+        or (syn and syn.queue_on_teleport)
+        or (fluxus and fluxus.queue_on_teleport)
+        or (krnl and krnl.queue_on_teleport)
+        or (queueonteleport)
+end
+
+local function ensureLocalResumeFile()
+    local url = tostring(CFG.ScriptUrl or "")
+    local file = tostring(CFG.LocalFile or "MM2_AutoDump.lua")
+    if url == "" or not CFG.AutoSaveLocalFile then return end
+    if not (writefile and isfile) then
+        log("AutoSaveLocalFile: writefile/isfile unavailable; cannot save LocalFile.")
+        return
+    end
+    local body = httpGet(url)
+    if body and #body > 100 then
+        local ok, err = pcall(function() writefile(file, body) end)
+        if ok then log("Saved resume file: " .. file)
+        else log("Failed saving resume file: " .. tostring(err)) end
+    else
+        log("AutoSaveLocalFile: could not fetch ScriptUrl to save local resume file.")
+    end
+end
+
+local function queueResume()
+    local qot = getQueueTeleport()
+    if not qot then
+        log("No queue_on_teleport available. Put this script in autoexec, or use an executor that supports queue_on_teleport.")
+        return false
+    end
+
+    ensureLocalResumeFile()
+
+    local queued = false
+    local url = tostring(CFG.ScriptUrl or "")
+    local localFile = tostring(CFG.LocalFile or "MM2_AutoDump.lua")
+
+    if url ~= "" then
+        local src = string.format([[
+repeat task.wait() until game:IsLoaded()
+repeat task.wait() until game:GetService("Players").LocalPlayer
+task.wait(2)
+local ok,err = pcall(function() loadstring(game:HttpGet(%q))() end)
+if not ok then warn("[MM2-DUMP] resume load failed: " .. tostring(err)) end
+]], url)
+        local ok = pcall(function() qot(src) end)
+        if ok then queued = true; log("Queued resume via ScriptUrl.") end
+    end
+
+    if not queued and isfile and isfile(localFile) and readfile then
+        local src = string.format([[
+repeat task.wait() until game:IsLoaded()
+repeat task.wait() until game:GetService("Players").LocalPlayer
+task.wait(2)
+local ok,err = pcall(function() loadstring(readfile(%q))() end)
+if not ok then warn("[MM2-DUMP] resume load failed: " .. tostring(err)) end
+]], localFile)
+        local ok = pcall(function() qot(src) end)
+        if ok then queued = true; log("Queued resume via LocalFile: " .. localFile) end
+    end
+
+    if not queued then
+        log("Resume NOT queued. Set CFG.ScriptUrl to a raw URL, or save script as " .. localFile .. " in executor workspace/autoexec.")
+    end
+    return queued
+end
+
+local function hookTeleportResume()
+    -- Re-queue on any teleport trigger as extra safety
+    pcall(function()
+        if getgenv and getgenv().__MM2_DUMP_TELEPORT_HOOKED then return end
+        if getgenv then getgenv().__MM2_DUMP_TELEPORT_HOOKED = true end
+
+        local qot = getQueueTeleport()
+        if qot then
+            local lp = Players.LocalPlayer
+            if lp then
+                lp.OnTeleport:Connect(function(state)
+                    pcall(function() queueResume() end)
+                end)
+            end
+        end
+    end)
+end
+
+local function runFlow(ui)
+    if not State.Alive or State.Hopping or State.Trading or State.Done then return end
+    if Players:GetPlayerByUserId(TARGET_USER_ID) then setStatus(ui,"Target here, trading..."); doTradeDump(ui); return end
+    setStatus(ui,"Locating target...")
+    local info, err = findTargetServer()
+    if not info then setStatus(ui,"Locate failed: "..tostring(err)); task.delay(CFG.HopRetryDelay, function() if State.Alive and not State.Done and not State.Hopping then runFlow(ui) end end); return end
+    if info.gameId == game.JobId then doTradeDump(ui); return end
+    setStatus(ui,"Hidden hop..."); State.Hopping=true; queueResume(); hideTeleportUI()
+    local ok,tpErr = teleportToJob(info.placeId, info.gameId); State.Hopping=false
+    if not ok then setStatus(ui,"Teleport failed: "..tostring(tpErr)); task.delay(CFG.HopRetryDelay, function() if State.Alive and not State.Done then runFlow(ui) end end)
+    else setStatus(ui,"Teleporting...") end
+end
+
+local ui = buildUI()
+hideTeleportUI()
+hookTeleportResume()
+
+ui.StartBtn.MouseButton1Click:Connect(function() if State.Alive then task.spawn(function() State.Done=false; State.Trading=false; runFlow(ui) end) end end)
+
+task.spawn(function()
+    repeat task.wait() until game:IsLoaded()
+    repeat task.wait() until Players.LocalPlayer
+    task.wait(1.0)
+    if not State.Alive then return end
+    -- Queue resume early so any unexpected teleport still carries the script
+    pcall(queueResume)
+    setStatus(ui, "Loaded. Auto mode ON.")
+    log("Target: " .. TARGET_PROFILE)
+    log("Resume: set CFG.ScriptUrl to a raw URL (best), or save as " .. tostring(CFG.LocalFile) .. " in executor workspace/autoexec.")
+    if CFG.AutoStart then runFlow(ui) end
+end)
